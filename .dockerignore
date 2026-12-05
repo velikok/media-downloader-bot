@@ -1,0 +1,9 @@
+.git
+.env
+temp_downloads
+downloads
+__pycache__
+*.pyc
+*.log
+*.bat
+test_downloader.py
