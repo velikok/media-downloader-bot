@@ -40,6 +40,11 @@ class TestDownloaderHelpers(unittest.TestCase):
         self.assertEqual(downloader.format_duration(65), "1:05")
         self.assertEqual(downloader.format_duration(3661), "1:01:01")
 
+    def test_ffmpeg_available(self):
+        exe = downloader.get_ffmpeg_path()
+        self.assertIsNotNone(exe)
+        self.assertTrue(os.path.exists(exe))
+
     def test_authorization(self):
         orig_ids = config.ALLOWED_USER_IDS
         orig_allow_all = config.ALLOW_ALL

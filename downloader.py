@@ -6,9 +6,29 @@ import subprocess
 import yt_dlp
 import config
 
+try:
+    import imageio_ffmpeg
+except ImportError:
+    imageio_ffmpeg = None
+
 
 os.makedirs(config.PC_DOWNLOADS_DIR, exist_ok=True)
 os.makedirs(config.TEMP_DIR, exist_ok=True)
+
+
+def get_ffmpeg_path() -> str | None:
+    """Возвращает путь к ffmpeg: системный или из пакета imageio-ffmpeg."""
+    sys_ffmpeg = shutil.which("ffmpeg")
+    if sys_ffmpeg:
+        return sys_ffmpeg
+    if imageio_ffmpeg is not None:
+        try:
+            exe = imageio_ffmpeg.get_ffmpeg_exe()
+            if exe and os.path.exists(exe):
+                return exe
+        except Exception:
+            pass
+    return None
 
 
 def sanitize_filename(name: str, max_len: int = 80) -> str:
@@ -39,6 +59,9 @@ def _base_ydl_opts() -> dict:
         "socket_timeout": 20,
         "retries": 3,
     }
+    ffmpeg_exe = get_ffmpeg_path()
+    if ffmpeg_exe:
+        opts["ffmpeg_location"] = ffmpeg_exe
     if config.YTDLP_PROXY:
         opts["proxy"] = config.YTDLP_PROXY
     return opts
@@ -73,36 +96,63 @@ def _find_downloaded_file(directory: str, prefix: str) -> str | None:
     ]
     if not candidates:
         return None
-    # Приоритет отдаем самому свежему итоговому файлу
     candidates.sort(key=os.path.getmtime, reverse=True)
     return candidates[0]
 
 
-def compress_video_to_limit(input_path: str, output_path: str, target_mb: int = 46) -> bool:
-    """Сжимает видео через ffmpeg, чтобы гарантированно поместиться в лимит Telegram (<50 МБ)."""
+def get_video_dimensions_and_duration(file_path: str) -> tuple[int, int, int]:
+    """Определяет (width, height, duration_sec) через ffmpeg -i без требования ffprobe."""
+    ffmpeg_exe = get_ffmpeg_path()
+    if not ffmpeg_exe:
+        return 0, 0, 0
     try:
-        probe = subprocess.run(
-            [
-                "ffprobe", "-v", "error",
-                "-show_entries", "format=duration",
-                "-of", "default=noprint_wrappers=1:nokey=1",
-                input_path,
-            ],
+        res = subprocess.run(
+            [ffmpeg_exe, "-i", file_path],
             capture_output=True,
             text=True,
-            timeout=20,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=15,
         )
-        duration = float(probe.stdout.strip() or 0)
-        if duration <= 0:
-            duration = 60.0
+        output = res.stderr or ""
+        duration = 0
+        dur_match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", output)
+        if dur_match:
+            h, m, s = int(dur_match.group(1)), int(dur_match.group(2)), float(dur_match.group(3))
+            duration = int(h * 3600 + m * 60 + s)
 
-        # Целевой общий битрейт (кбит/с) с запасом на контейнер mp4
+        width, height = 0, 0
+        dim_match = re.search(r"Video:.*?,\s*(\d{2,5})x(\d{2,5})(?:\s|,|\[)", output)
+        if dim_match:
+            width, height = int(dim_match.group(1)), int(dim_match.group(2))
+
+        return width, height, duration
+    except Exception:
+        return 0, 0, 0
+
+
+def compress_video_to_limit(
+    input_path: str,
+    output_path: str,
+    target_mb: int = 46,
+    duration_hint: int = 0,
+) -> bool:
+    """Сжимает видео через ffmpeg, чтобы гарантированно поместиться в лимит Telegram (<50 МБ)."""
+    ffmpeg_exe = get_ffmpeg_path()
+    if not ffmpeg_exe:
+        return False
+    try:
+        duration = float(duration_hint or 0)
+        if duration <= 0:
+            _, _, probed_dur = get_video_dimensions_and_duration(input_path)
+            duration = float(probed_dur or 60.0)
+
         total_kbps = int((target_mb * 8192) / duration * 0.92)
         audio_kbps = 96 if total_kbps > 350 else 64
         video_kbps = max(150, total_kbps - audio_kbps)
 
         cmd = [
-            "ffmpeg", "-y", "-i", input_path,
+            ffmpeg_exe, "-y", "-i", input_path,
             "-c:v", "libx264", "-preset", "veryfast",
             "-b:v", f"{video_kbps}k",
             "-maxrate", f"{int(video_kbps * 1.2)}k",
@@ -116,30 +166,6 @@ def compress_video_to_limit(input_path: str, output_path: str, target_mb: int = 
         return res.returncode == 0 and os.path.exists(output_path)
     except Exception:
         return False
-
-
-def get_video_dimensions_and_duration(file_path: str) -> tuple[int, int, int]:
-    """Возвращает (width, height, duration_sec) для корректного отображения видео в Telegram."""
-    try:
-        probe = subprocess.run(
-            [
-                "ffprobe", "-v", "error",
-                "-select_streams", "v:0",
-                "-show_entries", "stream=width,height:format=duration",
-                "-of", "default=noprint_wrappers=1:nokey=1",
-                file_path,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        lines = [line.strip() for line in probe.stdout.splitlines() if line.strip()]
-        width = int(lines[0]) if len(lines) > 0 else 0
-        height = int(lines[1]) if len(lines) > 1 else 0
-        duration = int(float(lines[2])) if len(lines) > 2 else 0
-        return width, height, duration
-    except Exception:
-        return 0, 0, 0
 
 
 def download_media(url: str, mode: str, job_id: str) -> dict:
@@ -172,7 +198,6 @@ def download_media(url: str, mode: str, job_id: str) -> dict:
         opts["merge_output_format"] = "mp4"
         opts["restrictfilenames"] = False
     else:
-        # vid_tg: приоритет H.264 (avc1) + AAC (m4a) в mp4 для идеального воспроизведения на iOS/Android
         opts["outtmpl"] = os.path.join(out_dir, f"{job_id}.%(ext)s")
         opts["format"] = (
             "bestvideo[vcodec^=avc][filesize<45M]+bestaudio[ext=m4a]/"
@@ -193,7 +218,6 @@ def download_media(url: str, mode: str, job_id: str) -> dict:
     if not file_path or not os.path.exists(file_path):
         raise FileNotFoundError("Не удалось найти скачанный файл после загрузки.")
 
-    # Для режима vid_pc переименовываем аккуратнее, без job_id префикса если возможно
     title = info.get("title") or "Видео"
     uploader = info.get("uploader") or info.get("channel") or ""
     duration = int(info.get("duration") or 0)
@@ -201,7 +225,6 @@ def download_media(url: str, mode: str, job_id: str) -> dict:
     compressed = False
 
     if mode == "vid_tg" and size_mb > config.MAX_TG_FILE_MB:
-        # Пробуем сжать, а оригинал на всякий случай сохраняем в PC_DOWNLOADS_DIR
         pc_backup = os.path.join(
             config.PC_DOWNLOADS_DIR,
             f"{sanitize_filename(title)}_{job_id}.mp4",
@@ -209,7 +232,12 @@ def download_media(url: str, mode: str, job_id: str) -> dict:
         shutil.copy2(file_path, pc_backup)
 
         compressed_path = os.path.join(config.TEMP_DIR, f"{job_id}_compressed.mp4")
-        if compress_video_to_limit(file_path, compressed_path, target_mb=config.MAX_TG_FILE_MB - 2):
+        if compress_video_to_limit(
+            file_path,
+            compressed_path,
+            target_mb=config.MAX_TG_FILE_MB - 2,
+            duration_hint=duration,
+        ):
             try:
                 os.remove(file_path)
             except OSError:

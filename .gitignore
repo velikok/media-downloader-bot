@@ -9,6 +9,7 @@ downloads/
 BotDownloads/
 *.log
 *.db
+*.bat
 .DS_Store
 Thumbs.db
 .vscode/
